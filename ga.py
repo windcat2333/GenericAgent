@@ -67,7 +67,7 @@ def code_run(code, code_type="python", timeout=60, cwd=None, code_cwd=None, stop
         t = threading.Thread(target=stream_reader, args=(process, full_stdout), daemon=True)
         t.start()
 
-        while t.is_alive():
+        while t.is_alive() or process.poll() is None:
             istimeout = time.time() - start_t > timeout
             if istimeout or stop_signal:
                 process.kill()
@@ -75,10 +75,16 @@ def code_run(code, code_type="python", timeout=60, cwd=None, code_cwd=None, stop
                 if istimeout: full_stdout.append("\n[Timeout Error] 超时强制终止")
                 else: full_stdout.append("\n[Stopped] 用户强制终止")
                 break
-            t.join(timeout=1)
+            wait_s = min(1, max(0.05, timeout - (time.time() - start_t)))
+            if t.is_alive():
+                t.join(timeout=wait_s)
+            else:
+                try: process.wait(timeout=wait_s)
+                except subprocess.TimeoutExpired: pass
 
         t.join(timeout=1)
-        exit_code = process.poll()
+        try: exit_code = process.wait(timeout=1) if process.poll() is None else process.returncode
+        except subprocess.TimeoutExpired: exit_code = process.poll()
 
         stdout_str = "".join(full_stdout)
         status = "success" if exit_code == 0 else "error"
@@ -142,11 +148,13 @@ def web_scan(tabs_only=False, switch_tab_id=None, text_only=False, maxlen=35000)
             }
         }
         if not tabs_only: 
-            importlib.reload(simphtml); result["content"] = simphtml.get_html(driver, cutlist=True, maxchars=maxlen, text_only=text_only)
+            importlib.reload(simphtml); result["content"] = simphtml.get_html(driver, cutlist=True, maxchars=maxlen, text_only=text_only, info=result)
             if text_only: result['content'] = smart_format(result['content'], max_str_len=maxlen//3, omit_str='\n\n[omitted long content]\n\n')
         return result
     except Exception as e:
-        return {"status": "error", "msg": format_error(e)}
+        error = {"status": "error", "msg": format_error(e)}
+        if getattr(e, 'extra_info', None): error['extra_info'] = e.extra_info
+        return error
     
 def format_error(e):
     exc_type, exc_value, exc_traceback = sys.exc_info()
