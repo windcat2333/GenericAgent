@@ -1,5 +1,8 @@
 import os, json, re, time, requests, sys, threading, urllib3, base64, importlib, uuid, pathlib, copy, platform
 from datetime import datetime
+from collections import defaultdict
+from contextvars import ContextVar
+from contextlib import contextmanager
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 _INFLIGHT = {}  # thread ident -> live socket; lets abort() close it even before response headers arrive
 _orig_conn_request = urllib3.connection.HTTPConnection.request
@@ -153,13 +156,22 @@ def _sanitize_leading_user_msg(msg):
     msg['content'] = blocks
     return msg
 
+STATS = defaultdict(int)  # Legacy callers only; live stats belong to each session.
+_silent = ContextVar('llm_silent', default=False)
+
+@contextmanager
+def silent():
+    token = _silent.set(True)
+    try: yield
+    finally: _silent.reset(token)
+
 _oldprint = print
 def safeprint(*argv):
+    if _silent.get(): return
     try: _oldprint(*argv)
     except OSError: pass
 print = safeprint
 
-STATS = {}
 
 def trim_messages_history(history, sess):
     cap = sess.context_win * 3
@@ -171,11 +183,15 @@ def trim_messages_history(history, sess):
     def cost(ms): return sum(_message_cost(m) for m in ms)
     sess._cd = vars(sess).get('_cd', 0) + 1
     if sess._cd % getattr(sess, 'cut_msg_interval', 7) == 0: compress_history_tags(history)
-    STATS.update(ctx=(c := cost(history)), msgs=len(history)); print(f'[Debug] Current context: {c} chars, {len(history)} messages.')
+    c = cost(history)
+    sess.stats = dict(ctx=c, msgs=len(history))
+    print(f'[Debug] Current context: {c} chars, {len(history)} messages.')
     if c <= cap: return
     sess._cd = 0
     compress_history_tags(history, keep_recent=4)
-    if cost(history) <= target: return
+    if (c := cost(history)) <= target:
+        sess.stats['ctx'] = c
+        return
     pre, post = history[:kp], history[kp:]; costs = [_message_cost(m) for m in post]; c = cost(pre) + sum(costs); i = 0
     while len(post) - i > 9 and c > target:
         c -= costs[i]; i += 1
@@ -190,7 +206,8 @@ def trim_messages_history(history, sess):
         gap = [{"role": "assistant", "content": _d()}] if m.get('role') == 'user' else [{"role": "user", "content": _d()}, {"role": "assistant", "content": _d()}]
         history[:] = pre + gap + post
     else: history[:] = pre + post
-    STATS.update(ctx=(c := cost(history)), msgs=len(history)); print(f'[Debug] Trimmed context, current: {c} chars, {len(history)} messages.')
+    sess.stats.update(ctx=(c := cost(history)), msgs=len(history))
+    print(f'[Debug] Trimmed context, current: {c} chars, {len(history)} messages.')
 
 def auto_make_url(base, path):
     b, p = base.rstrip('/'), path.strip('/')
@@ -198,13 +215,13 @@ def auto_make_url(base, path):
     if b.endswith(p): return b
     return f"{b}/{p}" if re.search(r'/v\d+(/|$)', b) else f"{b}/v1/{p}"
 
-def _parse_claude_json(data):
+def _parse_claude_json(data, *, stats):
     if data.get("stop_reason") == "refusal":
         err = "[Error: Claude refusal]"
         yield err
         return [{"type": "text", "text": err}]
     content_blocks = data.get("content", [])
-    _record_usage(data.get("usage", {}), "messages")
+    stats.update(_record_usage(data.get("usage", {}), "messages"))
     for b in content_blocks:
         if b.get("type") == "text": yield b.get("text", "")
         elif b.get("type") == "thinking": yield ""
@@ -215,7 +232,7 @@ def _raise_if_retryable_overload(emsg):
     if emsg and re.search(r'concurrency|retry later|overloaded|rate.?limit', emsg, re.I):
         raise requests.ConnectionError(emsg)
 
-def _parse_claude_sse(resp_lines):
+def _parse_claude_sse(resp_lines, *, stats):
     """Parse Anthropic SSE stream. Yields text chunks, returns list[content_block]."""
     content_blocks = []; current_block = None; tool_json_buf = ""
     stop_reason = None; got_message_stop = False; warn = None
@@ -233,7 +250,7 @@ def _parse_claude_sse(resp_lines):
         evt_type = evt.get("type", "")
         if evt_type == "message_start":
             usage = evt.get("message", {}).get("usage", {})
-            _record_usage(usage, "messages")
+            stats.update(_record_usage(usage, "messages"))
         elif evt_type == "content_block_start":
             block = evt.get("content_block", {})
             if block.get("type") == "text": current_block = {"type": "text", "text": ""}
@@ -267,7 +284,9 @@ def _parse_claude_sse(resp_lines):
             stop_reason = delta.get("stop_reason", stop_reason)
             out_usage = evt.get("usage", {})
             out_tokens = out_usage.get("output_tokens", 0)
-            if out_tokens: STATS['out'] = out_tokens; print(f"[Output] tokens={out_tokens} stop_reason={stop_reason}")
+            if out_tokens:
+                stats['out'] = out_tokens
+                print(f"[Output] tokens={out_tokens} stop_reason={stop_reason}")
         elif evt_type == "message_stop": got_message_stop = True
         elif evt_type == "error":
             err = evt.get("error", {})
@@ -307,7 +326,7 @@ def _try_parse_tool_args(raw):
 def _gemini_call_signature(tc):
     return ((tc.get("extra_content") or {}).get("google") or {}).get("thought_signature")
 
-def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
+def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False, *, stats):
     """Parse OpenAI SSE stream (chat_completions or responses API).
     Yields text chunks, returns list[content_block].
     content_block: {type:'text', text:str} | {type:'tool_use', id:str, name:str, input:dict}
@@ -355,27 +374,22 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
                 _raise_if_retryable_overload(emsg)
                 if emsg: content_text += f"!!!Error: {emsg}"; yield f"!!!Error: {emsg}"
                 break
-            elif etype == "response.completed":
-                usage = evt.get("response", {}).get("usage", {})
-                _record_usage(usage, api_mode)
-                break
-            elif etype == "response.incomplete":
+            elif etype in ("response.completed", "response.incomplete", "response.failed"):
+                response = evt.get("response") or {}
+                stats.update(_record_usage(response.get("usage"), api_mode))
+                if etype == "response.completed": break
+                if etype == "response.failed":
+                    err = response.get("error") or {}
+                    emsg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+                    _raise_if_retryable_overload(emsg)
+                    if emsg: content_text += f"!!!Error: {emsg}"; yield f"!!!Error: {emsg}"
+                    break
                 # DeepSeek/OpenAI responses stream may end here (no [DONE]); treat as valid terminal,
                 # record usage and surface a truncation marker instead of an empty-response retry storm.
-                usage = (evt.get("response") or {}).get("usage", {})
-                _record_usage(usage, api_mode)
-                reason = ((evt.get("response") or {}).get("incomplete_details") or {}).get("reason", "") or "unknown"
+                reason = (response.get("incomplete_details") or {}).get("reason", "") or "unknown"
                 if not content_text and not fc_buf:
                     marker = f"[!!! output truncated: {reason}]"
                     content_text += marker; yield marker
-                break
-            elif etype == "response.failed":
-                usage = (evt.get("response") or {}).get("usage", {})
-                _record_usage(usage, api_mode)
-                err = ((evt.get("response") or {}).get("error") or {})
-                emsg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
-                _raise_if_retryable_overload(emsg)
-                if emsg: content_text += f"!!!Error: {emsg}"; yield f"!!!Error: {emsg}"
                 break
         blocks = []
         if reasoning_text: blocks.append({"type": "thinking", "thinking": reasoning_text})
@@ -423,7 +437,7 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
                 if tc_id and not cur["id"]: cur["id"] = tc_id
                 if gemini and (sig := _gemini_call_signature(tc)): cur["_gemini_signature"] = sig
             last_usage = evt.get("usage") or last_usage
-        _record_usage(last_usage, api_mode)
+        stats.update(_record_usage(last_usage, api_mode))
         blocks = []
         if reasoning_text: blocks.append({"type": "thinking", "thinking": reasoning_text})
         if content_text: blocks.append({"type": "text", "text": content_text})
@@ -437,7 +451,7 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
         return blocks
 
 def _record_usage(usage, api_mode):
-    if not usage: return
+    if not usage: return {}
     # 上游常显式给 null；dict.get(k, 0) 遇 null 仍返回 None，后续加法会 TypeError
     def _i(v, default=0):
         try:
@@ -456,15 +470,15 @@ def _record_usage(usage, api_mode):
         if out: print(f"[Output] tokens={out}")
     elif api_mode == 'messages':
         ci, cr, raw_inp = _i(usage.get("cache_creation_input_tokens")), _i(usage.get("cache_read_input_tokens")), _i(usage.get("input_tokens"))
-        inp, cached, out = raw_inp + ci + cr, cr, 0
+        inp, cached, out = raw_inp + ci + cr, cr, _i(usage.get("output_tokens"))
         print(f"[Cache] input={raw_inp} creation={ci} read={cr}")
-    else: return
-    STATS.update(inp=inp, cached=cached, out=out)
+    else: return {}
+    return dict(inp=inp, cached=cached, out=out)
     
-def _parse_openai_json(data, api_mode="chat_completions", gemini=False):
+def _parse_openai_json(data, api_mode="chat_completions", gemini=False, *, stats):
+    stats.update(_record_usage(data.get("usage"), api_mode))
     blocks = []
     if api_mode == "responses":
-        _record_usage(data.get("usage") or {}, api_mode)
         for item in (data.get("output") or []):
             if item.get("type") == "message":
                 for p in (item.get("content") or []):
@@ -490,7 +504,6 @@ def _parse_openai_json(data, api_mode="chat_completions", gemini=False):
             marker = f"[!!! output truncated: {reason}]"
             blocks.append({"type": "text", "text": marker}); yield marker
     else:
-        _record_usage(data.get("usage") or {}, api_mode)
         msg = (data.get("choices") or [{}])[0].get("message", {})
         reasoning = msg.get("reasoning_content") or msg.get("reasoning", "")
         if reasoning:
@@ -506,11 +519,10 @@ def _parse_openai_json(data, api_mode="chat_completions", gemini=False):
             if gemini and (sig := _gemini_call_signature(tc)): blocks[-1]["_gemini_signature"] = sig
     return blocks
 
-def _stamp_oai_cache_markers(messages, model):
-    """Add cache_control to last 2 user messages for Anthropic models via OAI-compatible relay."""
-    ml = model.lower()
-    if not any(k in ml for k in ('claude', 'anthropic')): return
-    user_idxs = [i for i, m in enumerate(messages) if m.get('role') == 'user']
+def _stamp_cache_markers(messages, sess):
+    """Mark the last two user turns of the reusable prefix, not a private suffix."""
+    end = len(messages) - getattr(sess, 'uncached_tail', 0)
+    user_idxs = [i for i, m in enumerate(messages) if i < end and m.get('role') == 'user']
     for idx in user_idxs[-2:]:
         c = messages[idx].get('content')
         if isinstance(c, str):
@@ -519,8 +531,9 @@ def _stamp_oai_cache_markers(messages, model):
             c = list(c); c[-1] = dict(c[-1], cache_control={'type': 'ephemeral'})
             messages[idx] = {**messages[idx], 'content': c}
 
-def _stream_with_retry(sess, url, headers, payload, parse_fn):
-    STATS['session'] = sess.name
+def _stream_with_retry(sess, url, headers, payload, parse_fn, stats=None, **parse_kwargs):
+    if stats is None: stats = sess.stats = {}
+    stats['session'] = sess.name
     _RETRYABLE = {408, 409, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 529}
     cap = float(getattr(sess, 'max_retry_after', 60.0))
     def _delay(resp, attempt):
@@ -537,8 +550,9 @@ def _stream_with_retry(sess, url, headers, payload, parse_fn):
     for attempt in range(sess.max_retries + 1):
         if _stopped(): return []
         streamed = False
-        STATS.update(t_start=time.time(), t_ttft=None)
-        if not sess.stream: STATS['t_ttft'] = STATS['t_start']
+        for key in ('inp', 'cached', 'out', 't_end', 'tps'): stats.pop(key, None)
+        stats.update(t_start=time.time(), t_ttft=None)
+        if not sess.stream: stats['t_ttft'] = stats['t_start']
         try:
             if attempt == 0:  # urllib3 uses the connect timeout for uploads too.
                 request_body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
@@ -562,21 +576,21 @@ def _stream_with_retry(sess, url, headers, payload, parse_fn):
                     _il = r.iter_lines
                     def _probe(*a, **k):
                         for line in _il(*a, **k):
-                            if line and STATS.get('t_ttft') is None: STATS['t_ttft'] = time.time()
+                            if line and stats.get('t_ttft') is None: stats['t_ttft'] = time.time()
                             yield line
                     r.iter_lines = _probe
-                gen = parse_fn(r)
+                gen = parse_fn(r.iter_lines() if sess.stream else r.json(), stats=stats, **parse_kwargs)
                 try:
                     while True:
                         if getattr(sess, 'should_stop', None) and sess.should_stop():
-                            STATS['t_end'] = time.time(); return []
+                            stats['t_end'] = time.time(); return []
                         chunk = next(gen)
-                        if chunk and STATS.get('t_ttft') is None: STATS['t_ttft'] = time.time()
+                        if chunk and stats.get('t_ttft') is None: stats['t_ttft'] = time.time()
                         streamed = True; yield chunk
                 except StopIteration as e:
                     if not e.value and not streamed: raise requests.ConnectionError("empty response")
-                    STATS['t_end'] = time.time()
-                    STATS['tps'] = STATS.get('out', 0) / max(1e-9, STATS['t_end'] - max(STATS['t_ttft'] or 0, STATS['t_start']))
+                    stats['t_end'] = time.time()
+                    stats['tps'] = stats.get('out', 0) / max(1e-9, stats['t_end'] - max(stats['t_ttft'] or 0, stats['t_start']))
                     return e.value or []
         except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as e:
             err = f"!!!Error: {type(e).__name__}: {e}" if str(e) else f"!!!Error: {type(e).__name__}"
@@ -604,7 +618,7 @@ def _codex_client_metadata(sess, model, headers):
     return {"x-codex-window-id": wid, "x-codex-installation-id": iid, "session_id": _RESP_CACHE_KEY, "thread_id": _RESP_CACHE_KEY,
             "turn_id": tid, "root_turn_id": tid, "x-codex-turn-metadata": json.dumps(meta, separators=(',', ':'))}
 
-def _openai_stream(sess, messages, gemini=False):
+def _openai_stream(sess, messages, gemini=False, stats=None):
     model, api_mode = sess.model, sess.api_mode
     ml = model.lower()
     temperature = sess.temperature
@@ -623,7 +637,7 @@ def _openai_stream(sess, messages, gemini=False):
     else:
         url = auto_make_url(sess.api_base, "chat/completions")
         if sess.system: messages = [{"role": "system", "content": sess.system}] + messages
-        _stamp_oai_cache_markers(messages, model)
+        if 'claude' in ml or 'anthropic' in ml: _stamp_cache_markers(messages, sess)
         payload = {"model": model, "messages": messages, "stream": sess.stream}
         if sess.stream: payload["stream_options"] = {"include_usage": True}
         if temperature != 1: payload["temperature"] = temperature
@@ -632,9 +646,9 @@ def _openai_stream(sess, messages, gemini=False):
     tools = getattr(sess, 'tools', None)
     if tools: payload["tools"] = _prepare_oai_tools(tools, api_mode)
     if sess.service_tier: payload["service_tier"] = sess.service_tier
-    parse_fn = (lambda r: _parse_openai_sse(r.iter_lines(), api_mode, gemini)) if sess.stream else (lambda r: _parse_openai_json(r.json(), api_mode, gemini))
-    return (yield from _stream_with_retry(sess, url, headers, payload, parse_fn))
-        
+    parse = _parse_openai_sse if sess.stream else _parse_openai_json
+    return (yield from _stream_with_retry(sess, url, headers, payload, parse, stats, api_mode=api_mode, gemini=gemini))
+
 def _prepare_oai_tools(tools, api_mode="chat_completions"):
     if api_mode == "responses":
         resp_tools = []
@@ -746,6 +760,7 @@ class BaseSession:
         self.maxlen_multiplier = min(max(self.context_win / default_context_win * 0.75, 1.0), 3.0)
         self.cut_msg_interval = int(default_cut_msg_interval * self.maxlen_multiplier)
         self.trim_keep_prefix = max(0, int(cfg.get('trim_keep_prefix', 0) or 0))
+        self.stats = {}
         self.history = []; self.lock = threading.Lock(); self.system = ""
         self.name = cfg.get('name', self.model)
         self.extra_sys_prompt = cfg.get('extra_sys_prompt', '')
@@ -793,7 +808,7 @@ class BaseSession:
                 trim_messages_history(self.history, self)
                 messages = self.make_messages(self.history)
             content_blocks = None; content = ''
-            gen = self.raw_ask(messages)
+            gen = self.raw_ask(messages, self.stats)
             try:
                 while True: chunk = next(gen); content += chunk; yield chunk
             except StopIteration as e: content_blocks = e.value or []
@@ -883,7 +898,7 @@ class NativeClaudeSession(BaseSession):
         if self.user_agent == self.default_ua: self.user_agent = self.native_ua
         self.api_key_header = str(cfg.get('api_key_header', 'auto')).strip().lower()
         self.show_thinking = bool(cfg.get('show_thinking'))  # True: stream thinking text (like CC showThinkingSummaries)
-    def raw_ask(self, messages):
+    def raw_ask(self, messages, stats=None):
         if self.max_tokens is None: self.max_tokens = 8192
         model = self.model
         messages = _fix_messages(messages)
@@ -921,13 +936,10 @@ class NativeClaudeSession(BaseSession):
             payload["tools"] = tools
         else: print("[ERROR] No tools provided for this session.")
         payload['system'] = _cc_system(self.system, self.claude_compat)
-        user_idxs = [i for i, m in enumerate(messages) if m['role'] == 'user']
-        for idx in user_idxs[-2:]:
-            messages[idx] = {**messages[idx], "content": list(messages[idx]["content"])}
-            messages[idx]["content"][-1] = dict(messages[idx]["content"][-1], cache_control={"type": "ephemeral"})
+        _stamp_cache_markers(messages, self)
         url = auto_make_url(self.api_base, "messages") + '?beta=true'
-        parse_fn = (lambda r: _parse_claude_sse(r.iter_lines())) if self.stream else (lambda r: _parse_claude_json(r.json()))
-        return (yield from _stream_with_retry(self, url, headers, payload, parse_fn))
+        parse = _parse_claude_sse if self.stream else _parse_claude_json
+        return (yield from _stream_with_retry(self, url, headers, payload, parse, stats))
 
     def ask(self, msg):
         assert type(msg) is dict
@@ -936,10 +948,14 @@ class NativeClaudeSession(BaseSession):
             trim_messages_history(self.history, self)
             messages = [{"role": m["role"], "content": list(m["content"])} for m in self.history]
         streamed = False
-        gen = self.raw_ask(messages)
+        gen = self.raw_ask(messages, self.stats)
         try:
             while True:
                 chunk = next(gen)
+                if not streamed and chunk.startswith('!!!Error: HTTP 400:') and 'Audio input is not supported by this model' in chunk:
+                    import ga_media
+                    if ga_media.trim_media(self.history, self.trim_keep_prefix, force_audio=True):
+                        gen.close(); gen = self.raw_ask(copy.deepcopy(self.history), self.stats); chunk = next(gen)
                 streamed = streamed or bool(chunk)
                 yield chunk
         except StopIteration as e: content_blocks = e.value or []
@@ -969,11 +985,11 @@ class NativeOAISession(NativeClaudeSession):
         return bool(re.search(r'(?:^|[^a-z0-9])gpt(?=$|[^a-z])', self.model or '', re.I))
 
     native_ua = f"codex_exec/0.172.0 ({_CODEX_UA_OS}) unknown (codex_exec; 0.172.0)"
-    def raw_ask(self, messages):
+    def raw_ask(self, messages, stats=None):
         messages = _fix_messages(messages, allow_audio=self.accepts_audio)
         messages = _ensure_thinking_blocks(messages, self.model)
         gemini = self.api_mode == "chat_completions" and "gemini" in self.model.lower()
-        return (yield from _openai_stream(self, _msgs_claude2oai(messages, gemini), gemini))
+        return (yield from _openai_stream(self, _msgs_claude2oai(messages, gemini), gemini, stats))
 
 def openai_tools_to_claude(tools):
     """[{type:'function', function:{name,description,parameters}}] → [{name,description,input_schema}]."""
@@ -1035,7 +1051,7 @@ def _ensure_text_block(blocks, streamed=False):
     return None if match and streamed else txt
 
 def _write_llm_log(label, content, log_path=None, model=''):
-    if log_path is False: return
+    if log_path is False or _silent.get(): return
     if not log_path:
         log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), f'temp/model_responses/model_responses_{os.getpid()}.txt')
     os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
@@ -1062,7 +1078,7 @@ class MixinSession:
         'reasoning_effort', 'service_tier', 'thinking_type',
         'thinking_budget_tokens', 'omit_thinking', 'proxies', 'verify',
     })
-    _FACADE_STATE = frozenset({'name', 'history', 'system', 'tools', 'lock', '_cd'})
+    _FACADE_STATE = frozenset({'name', 'history', 'system', 'tools', 'lock', 'stats', '_cd'})
 
     def __init__(self, all_sessions, cfg):
         self._retries = cfg.get('max_retries', 3)
@@ -1084,6 +1100,7 @@ class MixinSession:
 
         primary = self._sessions[0]
         self.name = '|'.join(s.name for s in self._sessions)
+        self.stats = {}
         self.history = copy.deepcopy(primary.history)
         self.system = primary.system
         self.tools = getattr(primary, 'tools', None)
@@ -1119,13 +1136,14 @@ class MixinSession:
         session.system = self.system
         session.tools = openai_tools_to_claude(self.tools) if self.tools and type(session) is NativeClaudeSession else self.tools
         return messages if self._native else session.make_messages(messages)
-    def raw_ask(self, messages):
+    def raw_ask(self, messages, stats=None):
+        if stats is None: stats = self.stats = {}
         base, n = self._pick(), len(self._sessions)
         test_error = lambda x: isinstance(x, str) and x.lstrip().startswith(('!!!Error:', '[Error:'))
         for attempt in range(self._retries + 1):
             idx = (base + attempt) % n
             session = self._sessions[idx]
-            gen = session.raw_ask(self._prepare(idx, messages))
+            gen = session.raw_ask(self._prepare(idx, messages), stats)
             print(f'[MixinSession] Using session ({session.name})')
             last_chunk, return_val, yielded = None, [], False
             try:
